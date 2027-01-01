@@ -75,9 +75,9 @@ func (s *Server) registerDiagnosticFixers() {
 
 // fixShowLastServerLogs implements the "Show last server log lines" button.
 //
-// It reads through (*Server).GetServerLogs — the same call backing
-// GET /api/v1/servers/{id}/logs — so the log text is masked by the identical
-// scrubber (parseLogLine → scrubUpstreamText, issue #1148). That matters here
+// It reads the same lines as (*Server).GetServerLogs — the call backing
+// GET /api/v1/servers/{id}/logs — and masks them with the identical scrubber
+// (scrubUpstreamText, issue #1148). That matters here
 // because the FixResult crosses the REST API: the per-server log file is
 // written by mcpproxy AND by the child process, and both put credentials in it.
 //
@@ -91,7 +91,7 @@ func (s *Server) fixShowLastServerLogs(_ context.Context, req diagnostics.FixReq
 		}, nil
 	}
 
-	entries, err := s.GetServerLogs(req.ServerID, diagnosticsLogTailLines)
+	entries, err := s.serverLogLines(req.ServerID, diagnosticsLogTailLines)
 	if err != nil {
 		// Report the honest outcome. The placeholder answered "success" here
 		// too, which is exactly how a fixer that showed the user nothing ended
@@ -109,12 +109,14 @@ func (s *Server) fixShowLastServerLogs(_ context.Context, req diagnostics.FixReq
 		}, nil
 	}
 
-	// Render the scrubbed Message only. parseLogLine SYNTHESIZES Timestamp
-	// (time.Now()) and Level ("INFO") for any line it cannot parse — which is
-	// every raw stderr line piped from the child, i.e. the lines this button
-	// exists to show — so echoing those fields back would fabricate data. For
-	// an unparsed line Message is the whole original line, so nothing is lost.
-	//
+	// Render each line as it was written, scrubbed. parseLogLine cuts the
+	// timestamp and level out of a line it can parse and SYNTHESIZES them
+	// (time.Now(), "INFO") for a line it cannot, so rendering its entries
+	// would either drop those fields or fabricate them.
+	for i := range entries {
+		entries[i] = scrubUpstreamText(entries[i])
+	}
+
 	// Individual lines are never truncated: scrubUpstreamText drops the
 	// activity-store cap for live reads for this exact reason — a long line is
 	// often precisely what an operator opened the log for. What IS bounded is
@@ -137,7 +139,7 @@ func (s *Server) fixShowLastServerLogs(_ context.Context, req diagnostics.FixReq
 	start := 0
 	size := 0
 	for i := len(entries) - 1; i >= 0; i-- {
-		size += len(entries[i].Message) + 1
+		size += len(entries[i]) + 1
 		if size > budget && i != len(entries)-1 {
 			start = i + 1
 			break
@@ -147,7 +149,7 @@ func (s *Server) fixShowLastServerLogs(_ context.Context, req diagnostics.FixReq
 	var b strings.Builder
 	fmt.Fprintf(&b, "Last %d log line(s) for %q:\n", len(entries)-start, req.ServerID)
 	for i := start; i < len(entries); i++ {
-		b.WriteString(entries[i].Message)
+		b.WriteString(entries[i])
 		b.WriteByte('\n')
 	}
 	if start > 0 {

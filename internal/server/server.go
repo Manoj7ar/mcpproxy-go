@@ -4917,6 +4917,24 @@ func (s *Server) quarantinedServerFilter() func(serverName string) bool {
 
 // GetServerLogs returns recent log lines for a specific server
 func (s *Server) GetServerLogs(serverName string, tail int) ([]contracts.LogEntry, error) {
+	lines, err := s.serverLogLines(serverName, tail)
+	if err != nil {
+		return nil, err
+	}
+
+	// Parse lines into LogEntry structs
+	logEntries := make([]contracts.LogEntry, 0, len(lines))
+	for _, line := range lines {
+		logEntries = append(logEntries, parseLogLine(line, serverName))
+	}
+
+	s.logger.Debug("Retrieved server logs", zap.String("server", serverName), zap.Int("lines", len(logEntries)))
+	return logEntries, nil
+}
+
+// serverLogLines returns the last `tail` lines of a server's log file as they
+// were written. A missing file is an empty result, not an error.
+func (s *Server) serverLogLines(serverName string, tail int) ([]string, error) {
 	s.logger.Debug("GetServerLogs called", zap.String("server", serverName), zap.Int("tail", tail))
 
 	if s.runtime.UpstreamManager() == nil {
@@ -4963,7 +4981,7 @@ func (s *Server) GetServerLogs(serverName string, tail int) ([]contracts.LogEntr
 	// case — unknown server, path escape, unreadable file — still errors.
 	if _, err := os.Stat(logFile); os.IsNotExist(err) {
 		s.logger.Debug("No per-server log file yet", zap.String("server", serverName), zap.String("file", logFile))
-		return []contracts.LogEntry{}, nil
+		return []string{}, nil
 	}
 
 	// Read last N lines from file
@@ -4989,22 +5007,65 @@ func (s *Server) GetServerLogs(serverName string, tail int) ([]contracts.LogEntr
 	if len(lines) > tail {
 		start = len(lines) - tail
 	}
-	lines = lines[start:]
+	return lines[start:], nil
+}
 
-	// Parse lines into LogEntry structs
-	var logEntries []contracts.LogEntry
-	for _, line := range lines {
-		// Parse structured log format: timestamp [level] message
-		// Example: "2025-01-20 15:04:05 [INFO] Server started"
-		entry := parseLogLine(line, serverName)
-		logEntries = append(logEntries, entry)
+// fileLogTimeLayout is the timestamp layout of the per-server log file
+// (logs.getFileEncoder).
+const fileLogTimeLayout = "2006-01-02T15:04:05.000Z07:00"
+
+// fileLogLevels are the level names the log file encoders write, upper-cased.
+var fileLogLevels = map[string]bool{
+	"DEBUG": true, "INFO": true, "WARN": true, "ERROR": true,
+	"DPANIC": true, "PANIC": true, "FATAL": true,
+}
+
+// splitFileLogLine splits a line written by the per-server file encoder,
+// "2025-01-20T15:04:05.000Z | LEVEL | caller | message | {fields}", into its
+// timestamp, level and the text after them.
+func splitFileLogLine(line string) (ts time.Time, level, rest string, ok bool) {
+	parts := strings.SplitN(line, " | ", 3)
+	if len(parts) < 2 || !fileLogLevels[parts[1]] {
+		return time.Time{}, "", "", false
 	}
+	ts, err := time.Parse(fileLogTimeLayout, parts[0])
+	if err != nil {
+		return time.Time{}, "", "", false
+	}
+	if len(parts) == 3 {
+		rest = parts[2]
+	}
+	return ts, parts[1], rest, true
+}
 
-	s.logger.Debug("Retrieved server logs", zap.String("server", serverName), zap.Int("lines", len(logEntries)))
-	return logEntries, nil
+// jsonLogLineHeader reads the timestamp and level of a line written with
+// logging.json_format on: {"level":"info","ts":"2025-01-20T15:04:05Z",...}.
+func jsonLogLineHeader(line string) (ts time.Time, level string, ok bool) {
+	if !strings.HasPrefix(line, "{") {
+		return time.Time{}, "", false
+	}
+	var rec struct {
+		Level string `json:"level"`
+		TS    string `json:"ts"`
+	}
+	if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		return time.Time{}, "", false
+	}
+	level = strings.ToUpper(rec.Level)
+	ts, err := time.Parse(time.RFC3339, rec.TS)
+	if err != nil || !fileLogLevels[level] {
+		return time.Time{}, "", false
+	}
+	return ts, level, true
 }
 
 // parseLogLine parses a log line into a LogEntry.
+//
+// The timestamp and level come from the line itself. For the default file
+// format they are cut from the message, so a reader that prints
+// "timestamp [LEVEL] message" does not show them twice; a JSON line keeps its
+// whole text. A line in neither format (a continuation of a multi-line
+// message) gets the current time and INFO, with the whole line as its message.
 //
 // Issue #1148, round 4 finding 4: this is the REST twin of `tail_log`. The
 // per-server log file is written by mcpproxy AND by the child process, and both
@@ -5022,6 +5083,13 @@ func parseLogLine(line string, serverName string) contracts.LogEntry {
 		Level:     "INFO",
 		Message:   line, // Full line as fallback
 		Server:    serverName,
+	}
+
+	// The two formats the log file is written in.
+	if ts, level, rest, ok := splitFileLogLine(line); ok {
+		entry.Timestamp, entry.Level, entry.Message = ts, level, rest
+	} else if ts, level, ok := jsonLogLineHeader(line); ok {
+		entry.Timestamp, entry.Level = ts, level
 	}
 
 	// Try to parse timestamp and level
