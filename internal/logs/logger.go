@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/smart-mcp-proxy/mcpproxy-go/internal/config"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -500,6 +501,17 @@ func CreateHTTPLogger(config *config.LogConfig) (*zap.Logger, error) {
 	return logger, nil
 }
 
+// NewLineScanner returns a line scanner over a log file with no limit on line
+// length. A plain bufio.Scanner stops with ErrTooLong at 64 KB, and a
+// per-server log can hold longer lines: the launcher pumps child output lines
+// of up to 1 MiB into it. The whole-file readers keep every line in memory
+// already, so the size of the file is still the only bound.
+func NewLineScanner(r io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 4096), math.MaxInt)
+	return scanner
+}
+
 // ReadUpstreamServerLogTail reads the last N lines from an upstream server log file
 func ReadUpstreamServerLogTail(config *config.LogConfig, serverName string, lines int) ([]string, error) {
 	if lines <= 0 {
@@ -537,7 +549,7 @@ func ReadUpstreamServerLogTail(config *config.LogConfig, serverName string, line
 
 	// Read all lines
 	var allLines []string
-	scanner := bufio.NewScanner(file)
+	scanner := NewLineScanner(file)
 	for scanner.Scan() {
 		allLines = append(allLines, scanner.Text())
 	}

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -4975,7 +4974,7 @@ func (s *Server) GetServerLogs(serverName string, tail int) ([]contracts.LogEntr
 
 	// Use a simple tail implementation - read lines into buffer
 	var lines []string
-	scanner := bufio.NewScanner(file)
+	scanner := logs.NewLineScanner(file)
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 	}

@@ -44,8 +44,8 @@ const diagnosticsLogTailLines = 50
 // diagnosticsPreviewMaxBytes bounds the rendered log tail.
 //
 // diagnosticsLogTailLines bounds the line COUNT, not the byte size, and a child
-// MCP server is free to print a 60KB JSON blob on a single line (bufio.Scanner's
-// default 64KB token limit is the only ceiling GetServerLogs imposes). This
+// MCP server is free to print a 60KB JSON blob on a single line (GetServerLogs
+// puts no ceiling on the length of a line). This
 // Preview is delivered as a Web-UI notification, not into a log viewer, so 50
 // such lines would be a multi-megabyte toast. The cap keeps the NEWEST lines —
 // a tail is read bottom-up — and the fixer states plainly what it dropped, so
